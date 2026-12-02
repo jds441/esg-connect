@@ -66,7 +66,11 @@ $('signin').addEventListener('submit', async (ev) => {
     diag('password grant', 'ok, ' + used + ' rounds; page session ' + String(claims(session.access_token).session_id || '').slice(0, 8));
     const refuse = async (why, text) => { await endPageSession(why); pageSession = false; say(text, true); $('go').disabled = false; };
     const det = await sb.auth.oauth.getAuthorizationDetails(authId);
-    if (det.error) { await endPageSession('details error'); pageSession = false; say('Supabase did not accept this request: ' + det.error.message, true); return; }
+    if (det.error) {   // a request is bound to the first login that opens it and lasts 10 minutes: a second login or a late one is refused
+      await endPageSession('details error'); pageSession = false;
+      if (/authorization not found|expired/i.test(String(det.error.message || ''))) { say('This sign-in request has already been used or has expired. Close this tab, click Connect again in Claude, and sign in with the right login first.', true); return; }
+      say('Supabase did not accept this request: ' + det.error.message, true); return;
+    }
     const d = det.data || {};
     diag('authorization details', JSON.stringify({ keys: Object.keys(d), scope: d.scope || null }));
     if (!d.authorization_id && d.redirect_url) { await endPageSession('already approved'); location.assign(d.redirect_url); return; }
