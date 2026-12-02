@@ -11,6 +11,7 @@ const CLIENTS = {
   '722a2083-0267-45e3-8482-bc6dffee4bd6': { area: 'prod', label: 'ESG Suite' },
 };
 const AREA_WORDS = { test: 'TEST area', prod: 'production area' };
+const DEV_CAN = 'Read the hosted job stores of the developer\'s area (job records, Mapper, sampling plans, bore logs, field forms, Docs Templates, Surfaces and the rest; never timesheets, billing or the Dashboard\'s own documents). It makes no changes in this stage.';
 const ITERS = [600000, 10000];   // D131: a login is under one of the two counts; the Dashboard tries both (_siGrantEither)
 const $ = (id) => document.getElementById(id);
 const authId = new URLSearchParams(location.search).get('authorization_id');
@@ -35,6 +36,7 @@ async function endPageSession(why) {
   diag('page session signed out (' + why + ')', error ? 'error ' + error.message : 'ok');
 }
 let pageSession = false;
+let devCid = null, devFactor = null;
 if (!authId) {
   say('This page opens from Claude when you connect the ESG Suite connector. Start from Claude.', true);
   $('go').disabled = true;
@@ -69,8 +71,17 @@ $('signin').addEventListener('submit', async (ev) => {
     diag('authorization details', JSON.stringify({ keys: Object.keys(d), scope: d.scope || null }));
     if (!d.authorization_id && d.redirect_url) { await endPageSession('already approved'); location.assign(d.redirect_url); return; }
     const cid = String((d.client && (d.client.id || d.client.client_id)) || '');
-    const known = Object.prototype.hasOwnProperty.call(CLIENTS, cid) ? CLIENTS[cid] : null;
-    diag('client', (cid.slice(0, 8) || '(none)') + ' ' + (known ? known.area : 'unknown'));
+    let known = Object.prototype.hasOwnProperty.call(CLIENTS, cid) ? CLIENTS[cid] : null;
+    if (!known && cid) {   // D250 add. 6: a developer client is known to the database only
+      const dc = await sb.rpc('connector_dev_consent_check', { p_client_id: cid });
+      const v = dc.data || {};
+      diag('developer client', dc.error ? 'error ' + dc.error.message : String(!!v.developer) + (v.developer ? ' allowed ' + String(!!v.allowed) : ''));
+      if (v.developer === true && (v.area === 'test' || v.area === 'prod')) {
+        if (v.area === area && v.allowed !== true) { await refuse('refused: not the developer', 'The ESG Suite developer connector is for the developer only.'); return; }
+        known = { area: v.area, label: String(v.label || 'ESG Suite Developer'), developer: true };
+      }
+    }
+    diag('client', (cid.slice(0, 8) || '(none)') + ' ' + (known ? known.area + (known.developer ? ' developer' : '') : 'unknown'));
     if (!known) { await refuse('refused: unknown client', 'This page only connects the ESG Suite connectors, and this request is from another application.'); return; }
     if (known.area !== area) {
       await refuse('refused: login and connector areas differ', known.area === 'test'
@@ -90,8 +101,55 @@ $('signin').addEventListener('submit', async (ev) => {
     $('cname').textContent = c.name || c.client_name || c.id || c.client_id || '(unnamed client)';
     $('cred').textContent = d.redirect_uri || '';
     $('cscope').textContent = d.scope || '(none)';
+    if (known.developer) {
+      $('ccan').textContent = DEV_CAN;
+      devCid = cid;
+      await startSecondFactor();
+      return;
+    }
     $('signin').hidden = true; $('consent').hidden = false; say('');
   } catch (e) { say('Something went wrong: ' + (e && e.message || e), true); $('go').disabled = false; }
+});
+// D250 add. 6: the authenticator code (Supabase Auth TOTP) - enrol the first time, then a code on every sign-in
+async function startSecondFactor() {
+  const lf = await sb.auth.mfa.listFactors();
+  if (lf.error) throw new Error('the authenticator factors could not be read: ' + lf.error.message);
+  const all = (lf.data && lf.data.all) || [];
+  const done = all.find((f) => f.factor_type === 'totp' && f.status === 'verified');
+  diag('authenticator', done ? 'enrolled' : 'not yet enrolled');
+  if (done) {
+    devFactor = done.id;
+  } else {
+    for (const f of all.filter((x) => x.factor_type === 'totp' && x.status !== 'verified')) { await sb.auth.mfa.unenroll({ factorId: f.id }); }
+    const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'ESG developer connector ' + new Date().toISOString().slice(0, 16), issuer: 'ESG Suite' });
+    if (en.error || !en.data) throw new Error('the authenticator could not be set up: ' + (en.error ? en.error.message : 'no answer'));
+    devFactor = en.data.id;
+    $('qr').src = (en.data.totp && en.data.totp.qr_code) || '';
+    $('secret').textContent = (en.data.totp && en.data.totp.secret) || '';
+    $('enrol').hidden = false;
+  }
+  $('signin').hidden = true; $('mfa').hidden = false; say('');
+  $('code').focus();
+}
+$('mfa').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const code = $('code').value.replace(/\s+/g, '');
+  if (!/^[0-9]{6}$/.test(code)) { say('Enter the six-digit code from your authenticator app.', true); return; }
+  $('verify').disabled = true; say('Checking the code...');
+  try {
+    const v = await sb.auth.mfa.challengeAndVerify({ factorId: devFactor, code: code });
+    $('code').value = '';
+    if (v.error) { say('That code was not accepted: ' + v.error.message, true); $('verify').disabled = false; return; }
+    diag('authenticator code', 'verified');
+    const mk = await sb.rpc('connector_dev_mfa_mark', { p_client_id: devCid });
+    diag('second factor recorded', mk.error ? 'error ' + mk.error.message : JSON.stringify(mk.data));
+    if (mk.error || !(mk.data && mk.data.ok === true)) {
+      await endPageSession('refused: no mark'); pageSession = false;
+      say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
+      return;
+    }
+    $('mfa').hidden = true; $('consent').hidden = false; say('');
+  } catch (e) { say('Something went wrong: ' + (e && e.message || e), true); $('verify').disabled = false; }
 });
 async function decide(approve) {
   $('approve').disabled = true; $('deny').disabled = true;
