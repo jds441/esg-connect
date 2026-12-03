@@ -73,7 +73,20 @@ $('signin').addEventListener('submit', async (ev) => {
     }
     const d = det.data || {};
     diag('authorization details', JSON.stringify({ keys: Object.keys(d), scope: d.scope || null }));
-    if (!d.authorization_id && d.redirect_url) { await endPageSession('already approved'); location.assign(d.redirect_url); return; }
+    if (!d.authorization_id && d.redirect_url) {
+      // 2026-12-03: Supabase approved this request itself (a stored consent). A developer client still takes the code first, or the
+      // database serves the new session nothing (no second-factor mark beside it) and Claude keeps showing Connect.
+      const da = await sb.rpc('connector_dev_authorization', { p_authorization_id: authId });
+      diag('already approved', da.error ? 'error ' + da.error.message : 'developer ' + String(!!(da.data && da.data.developer)));
+      if (da.data && da.data.developer === true && da.data.client_id) {
+        const back = d.redirect_url;
+        mfaCid = devCid = String(da.data.client_id); mfaDev = true;
+        afterCode = async () => { await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
+        await startSecondFactor();
+        return;
+      }
+      await endPageSession('already approved'); location.assign(d.redirect_url); return;
+    }
     const cid = String((d.client && (d.client.id || d.client.client_id)) || '');
     let known = Object.prototype.hasOwnProperty.call(CLIENTS, cid) ? CLIENTS[cid] : null;
     if (!known && cid) {   // D250 add. 6: a developer client is known to the database only
@@ -81,7 +94,14 @@ $('signin').addEventListener('submit', async (ev) => {
       const v = dc.data || {};
       diag('developer client', dc.error ? 'error ' + dc.error.message : String(!!v.developer) + (v.developer ? ' allowed ' + String(!!v.allowed) : ''));
       if (v.developer === true && (v.area === 'test' || v.area === 'prod')) {
-        if (v.area === area && v.allowed !== true) { await refuse('refused: not the developer', 'The ESG Suite developer connector is for the developer only.'); return; }
+        if (v.area === area && v.allowed !== true) {
+          // D265 (2026-12-03): once a login must give the code, fsx_me answers nothing to this password-only (aal1) session, so the
+          // check is blind until the code: then connector_dev_mfa_mark asks again at aal2 and refuses anyone but the developer.
+          const ms = await sb.rpc('fsx_mfa_status');
+          const m = (ms && ms.data) || {};
+          diag('developer check before the code', JSON.stringify({ due: !!m.due, aal: m.aal || '' }));
+          if (!(m.ok === true && m.due === true && m.aal !== 'aal2')) { await refuse('refused: not the developer', 'The ESG Suite developer connector is for the developer only.'); return; }
+        }
         known = { area: v.area, label: String(v.label || 'ESG Suite Developer'), developer: true };
       }
     }
@@ -162,7 +182,9 @@ $('mfa').addEventListener('submit', async (ev) => {
       say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
       return;
     }
-    if (afterCode && !(await afterCode())) { $('mfa').hidden = true; $('signin').hidden = false; return; }
+    const after = afterCode ? await afterCode() : true;
+    if (after === 'left') return;   // a self-approved reconnect: back to Claude
+    if (!after) { $('mfa').hidden = true; $('signin').hidden = false; return; }
     $('mfa').hidden = true; $('consent').hidden = false; say('');
   } catch (e) { say('Something went wrong: ' + (e && e.message || e), true); $('verify').disabled = false; }
 });
