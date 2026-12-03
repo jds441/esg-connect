@@ -36,7 +36,7 @@ async function endPageSession(why) {
   diag('page session signed out (' + why + ')', error ? 'error ' + error.message : 'ok');
 }
 let pageSession = false;
-let devCid = null, devFactor = null;
+let devCid = null, devFactor = null, mfaCid = null, mfaDev = false, afterCode = null;
 if (!authId) {
   say('This page opens from Claude when you connect the ESG Suite connector. Start from Claude.', true);
   $('go').disabled = true;
@@ -93,24 +93,34 @@ $('signin').addEventListener('submit', async (ev) => {
         : 'The ESG Suite connector takes your real work login. TEST logins (+esgtest) connect the ESG Suite (TEST) connector.');
       return;
     }
-    const me = await sb.rpc('fsx_me');
-    const mem = Array.isArray(me.data) ? me.data.find((e) => e && e.t === TENANT && e.a === area && ROLES.indexOf(e.r) > -1) : null;
-    diag('fsx_me', me.error ? 'error ' + me.error.message : JSON.stringify((me.data || []).map((e) => e.t + '/' + e.a + '/' + e.r)));
-    if (!mem) { await refuse('refused', 'This login has no staff or admin membership on the ESG ' + words + ', so it cannot connect.'); return; }
-    const elsewhere = area === 'test' && Array.isArray(me.data) ? me.data.filter((e) => e && e.a !== 'test') : [];   // SUP-37-08: TEST serves TEST-only logins
-    if (elsewhere.length) { await refuse('refused: a membership outside TEST', 'This login also has a production membership, so it cannot connect the TEST connector. Use a TEST login (+esgtest).'); return; }
-    const c = d.client || {};
-    $('who').textContent = who.body.name || who.body.id;
-    $('clabel').textContent = known.label;
-    $('cname').textContent = c.name || c.client_name || c.id || c.client_id || '(unnamed client)';
-    $('cred').textContent = d.redirect_uri || '';
-    $('cscope').textContent = d.scope || '(none)';
-    if (known.developer) {
-      $('ccan').textContent = DEV_CAN;
-      devCid = cid;
+    // D265: the code first - the developer client always; a staff client when the login is due or has an authenticator set up
+    const fx = known.developer ? null : await sb.rpc('fsx_mfa_status');
+    const fs = (fx && fx.data) || {};
+    if (fx) diag('authenticator status', fx.error ? 'error ' + fx.error.message : JSON.stringify({ due: !!fs.due, enrolled: !!fs.enrolled, aal: fs.aal || '' }));
+    const membership = async () => {
+      const me = await sb.rpc('fsx_me');
+      const mem = Array.isArray(me.data) ? me.data.find((e) => e && e.t === TENANT && e.a === area && ROLES.indexOf(e.r) > -1) : null;
+      diag('fsx_me', me.error ? 'error ' + me.error.message : JSON.stringify((me.data || []).map((e) => e.t + '/' + e.a + '/' + e.r)));
+      if (!mem) { await refuse('refused', 'This login has no staff or admin membership on the ESG ' + words + ', so it cannot connect.'); return false; }
+      const elsewhere = area === 'test' && Array.isArray(me.data) ? me.data.filter((e) => e && e.a !== 'test') : [];   // SUP-37-08: TEST serves TEST-only logins
+      if (elsewhere.length) { await refuse('refused: a membership outside TEST', 'This login also has a production membership, so it cannot connect the TEST connector. Use a TEST login (+esgtest).'); return false; }
+      const c = d.client || {};
+      $('who').textContent = who.body.name || who.body.id;
+      $('clabel').textContent = known.label;
+      $('cname').textContent = c.name || c.client_name || c.id || c.client_id || '(unnamed client)';
+      $('cred').textContent = d.redirect_uri || '';
+      $('cscope').textContent = d.scope || '(none)';
+      if (known.developer) $('ccan').textContent = DEV_CAN;
+      return true;
+    };
+    if (known.developer || (fs.ok === true && fs.aal !== 'aal2' && (fs.due === true || fs.enrolled === true))) {
+      mfaCid = cid; mfaDev = !!known.developer;
+      if (known.developer) devCid = cid;
+      afterCode = membership;
       await startSecondFactor();
       return;
     }
+    if (!(await membership())) return;
     $('signin').hidden = true; $('consent').hidden = false; say('');
   } catch (e) { say('Something went wrong: ' + (e && e.message || e), true); $('go').disabled = false; }
 });
@@ -125,7 +135,7 @@ async function startSecondFactor() {
     devFactor = done.id;
   } else {
     for (const f of all.filter((x) => x.factor_type === 'totp' && x.status !== 'verified')) { await sb.auth.mfa.unenroll({ factorId: f.id }); }
-    const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'ESG developer connector ' + new Date().toISOString().slice(0, 16), issuer: 'ESG Suite' });
+    const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'ESG Suite ' + new Date().toISOString().slice(0, 16), issuer: 'ESG Suite' });
     if (en.error || !en.data) throw new Error('the authenticator could not be set up: ' + (en.error ? en.error.message : 'no answer'));
     devFactor = en.data.id;
     $('qr').src = (en.data.totp && en.data.totp.qr_code) || '';
@@ -145,13 +155,14 @@ $('mfa').addEventListener('submit', async (ev) => {
     $('code').value = '';
     if (v.error) { say('That code was not accepted: ' + v.error.message, true); $('verify').disabled = false; return; }
     diag('authenticator code', 'verified');
-    const mk = await sb.rpc('connector_dev_mfa_mark', { p_client_id: devCid });
+    const mk = await sb.rpc(mfaDev ? 'connector_dev_mfa_mark' : 'connector_mfa_mark', { p_client_id: mfaDev ? devCid : mfaCid });
     diag('second factor recorded', mk.error ? 'error ' + mk.error.message : JSON.stringify(mk.data));
     if (mk.error || !(mk.data && mk.data.ok === true)) {
       await endPageSession('refused: no mark'); pageSession = false;
       say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
       return;
     }
+    if (afterCode && !(await afterCode())) { $('mfa').hidden = true; $('signin').hidden = false; return; }
     $('mfa').hidden = true; $('consent').hidden = false; say('');
   } catch (e) { say('Something went wrong: ' + (e && e.message || e), true); $('verify').disabled = false; }
 });
