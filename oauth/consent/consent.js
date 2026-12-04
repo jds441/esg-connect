@@ -85,6 +85,20 @@ $('signin').addEventListener('submit', async (ev) => {
         await startSecondFactor();
         return;
       }
+      // 2026-12-04 (D265): a staff client's stored consent takes the code too when the login is due or has an authenticator set up,
+      // or the database serves its new session nothing (no connector_mfa mark beside it) and Claude says it could not finish
+      // connecting. A stored consent's details name no client, so the mark goes to the staff client of the login's area (CLIENTS).
+      const sx = await sb.rpc('fsx_mfa_status');
+      const sm = (sx && sx.data) || {};
+      diag('authenticator status', sx.error ? 'error ' + sx.error.message : JSON.stringify({ due: !!sm.due, enrolled: !!sm.enrolled, aal: sm.aal || '' }));
+      const staffCid = Object.keys(CLIENTS).find((k) => CLIENTS[k].area === area) || null;
+      if (staffCid && sm.ok === true && sm.aal !== 'aal2' && (sm.due === true || sm.enrolled === true)) {
+        const back = d.redirect_url;
+        mfaCid = staffCid; mfaDev = false;
+        afterCode = async () => { await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
+        await startSecondFactor();
+        return;
+      }
       await endPageSession('already approved'); location.assign(d.redirect_url); return;
     }
     const cid = String((d.client && (d.client.id || d.client.client_id)) || '');
