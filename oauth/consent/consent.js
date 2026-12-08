@@ -4,12 +4,17 @@ if (window.top !== window.self) { throw new Error('framed'); }   // never run in
 document.documentElement.style.display = 'block';
 const SB_URL = 'https://fnkhosoifmhutlaxpjfu.supabase.co';
 const SB_KEY = 'sb_publishable_Hb8sCBzO10O5p15F02-Gsg_xtwFOE-X';
-const TENANT = 'esg', ROLES = ['staff', 'admin'];
-// the connector clients this page approves, by OAuth client id (= connector_clients.client_id); any other client is refused
+const ROLES = ['staff', 'admin'];
+// the connector clients this page approves, by OAuth client id (= connector_clients.client_id, which binds each to one company and
+// area); any other client is refused. D250 add. 22: the ARC Suite clients (tenant arc) beside ESG's.
 const CLIENTS = {
-  '056170ea-7767-4fe0-8915-47bff502ca64': { area: 'test', label: 'ESG Suite (TEST)' },
-  '722a2083-0267-45e3-8482-bc6dffee4bd6': { area: 'prod', label: 'ESG Suite' },
+  '056170ea-7767-4fe0-8915-47bff502ca64': { tenant: 'esg', area: 'test', label: 'ESG Suite (TEST)' },
+  '722a2083-0267-45e3-8482-bc6dffee4bd6': { tenant: 'esg', area: 'prod', label: 'ESG Suite' },
+  'cb5400e1-80a1-453a-8af0-f56a6cc45c48': { tenant: 'arc', area: 'test', label: 'ARC Suite (TEST)' },
+  '18c69cbb-fc0a-40aa-ad41-39168cf73c7a': { tenant: 'arc', area: 'prod', label: 'ARC Suite' },
 };
+const COMPANY = { esg: 'ESG', arc: 'ARC' };
+const ARC_CAN = 'Read what your ARC Suite login can read: ARC\'s jobs, clients, your tasks and who is booked on the ARC Schedule. Where your role allows it, change a task, a step of a job\'s path, a note or a contact, or book, change or cancel your own time on the ARC Schedule, after you agree to each change (a Tracker change is undone from the ARC Dashboard). It deletes, issues and sends nothing.';
 const AREA_WORDS = { test: 'TEST area', prod: 'production area' };
 const DEV_CAN = 'Read the hosted job stores of the developer\'s area (job records, Mapper, sampling plans, bore logs, field forms, Docs Templates, Surfaces and the rest; never timesheets, billing or the Dashboard\'s own documents). It makes no changes in this stage.';
 const ITERS = [600000, 10000];   // D131: a login is under one of the two counts; the Dashboard tries both (_siGrantEither)
@@ -26,10 +31,18 @@ async function secret(password, staffId, iter) {
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(staffId + '|auth'), iterations: iter, hash: 'SHA-256' }, km, 256);
   return b64url(bits);
 }
-async function lookup(email, area) {
-  const r = await fetch(SB_URL + '/functions/v1/esg-signin-lookup', { method: 'POST', headers: { apikey: SB_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email, tenant: TENANT, area: area }) });
+async function lookupIn(email, tenant, area) {
+  const r = await fetch(SB_URL + '/functions/v1/esg-signin-lookup', { method: 'POST', headers: { apikey: SB_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email, tenant: tenant, area: area }) });
   let body = null; try { body = await r.json(); } catch (_) { body = null; }
-  return { status: r.status, body: body };
+  return { status: r.status, body: body, tenant: tenant };
+}
+// D250 add. 22: the login is the same one in both companies (one sign-in per email); ESG's roster first, then ARC's (an ARC-only
+// person). Which company the connector serves is the client's (CLIENTS), checked against the login's memberships after sign-in.
+async function lookup(email, area) {
+  const e = await lookupIn(email, 'esg', area);
+  if (e.status !== 404) return e;
+  const a = await lookupIn(email, 'arc', area);
+  return a.status === 404 ? e : a;
 }
 async function endPageSession(why) {
   const { error } = await sb.auth.signOut({ scope: 'local' });
@@ -49,9 +62,9 @@ $('signin').addEventListener('submit', async (ev) => {
     const area = /\+esgtest[^@]*@/.test(email) ? 'test' : 'prod';   // the D115 test-login rule (+esgtest, +esgtest-user ...)
     const words = AREA_WORDS[area];
     const who = await lookup(email, area);
-    diag('lookup', area + ' ' + who.status + ' ' + ((who.body && (who.body.ok ? 'found' : who.body.error)) || ''));
+    diag('lookup', who.tenant + ' ' + area + ' ' + who.status + ' ' + ((who.body && (who.body.ok ? 'found' : who.body.error)) || ''));
     if (!(who.body && who.body.ok && who.body.id)) {
-      say(who.status === 404 ? 'That email has no login on the ESG ' + words + '.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
+      say(who.status === 404 ? 'That email has no login on the ' + words + ' of the ESG Suite or the ARC Suite.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
       $('go').disabled = false; return;
     }
     let session = null, used = null;
@@ -87,14 +100,15 @@ $('signin').addEventListener('submit', async (ev) => {
       }
       // 2026-12-04 (D265): a staff client's stored consent takes the code too when the login is due or has an authenticator set up,
       // or the database serves its new session nothing (no connector_mfa mark beside it) and Claude says it could not finish
-      // connecting. A stored consent's details name no client, so the mark goes to the staff client of the login's area (CLIENTS).
+      // connecting. A stored consent's details name no client, so the mark goes to each staff client of the login's area (CLIENTS: ESG's
+      // and ARC's, D250 add. 22); the database records it only where the login has that company's membership.
       const sx = await sb.rpc('fsx_mfa_status');
       const sm = (sx && sx.data) || {};
       diag('authenticator status', sx.error ? 'error ' + sx.error.message : JSON.stringify({ due: !!sm.due, enrolled: !!sm.enrolled, aal: sm.aal || '' }));
-      const staffCid = Object.keys(CLIENTS).find((k) => CLIENTS[k].area === area) || null;
-      if (staffCid && sm.ok === true && sm.aal !== 'aal2' && (sm.due === true || sm.enrolled === true)) {
+      const staffCids = Object.keys(CLIENTS).filter((k) => CLIENTS[k].area === area);
+      if (staffCids.length && sm.ok === true && sm.aal !== 'aal2' && (sm.due === true || sm.enrolled === true)) {
         const back = d.redirect_url;
-        mfaCid = staffCid; mfaDev = false;
+        mfaCid = staffCids; mfaDev = false;
         afterCode = async () => { await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
         await startSecondFactor();
         return;
@@ -116,15 +130,15 @@ $('signin').addEventListener('submit', async (ev) => {
           diag('developer check before the code', JSON.stringify({ due: !!m.due, aal: m.aal || '' }));
           if (!(m.ok === true && m.due === true && m.aal !== 'aal2')) { await refuse('refused: not the developer', 'The ESG Suite developer connector is for the developer only.'); return; }
         }
-        known = { area: v.area, label: String(v.label || 'ESG Suite Developer'), developer: true };
+        known = { tenant: 'esg', area: v.area, label: String(v.label || 'ESG Suite Developer'), developer: true };
       }
     }
     diag('client', (cid.slice(0, 8) || '(none)') + ' ' + (known ? known.area + (known.developer ? ' developer' : '') : 'unknown'));
-    if (!known) { await refuse('refused: unknown client', 'This page only connects the ESG Suite connectors, and this request is from another application.'); return; }
+    if (!known) { await refuse('refused: unknown client', 'This page only connects the ESG Suite and ARC Suite connectors, and this request is from another application.'); return; }
     if (known.area !== area) {
       await refuse('refused: login and connector areas differ', known.area === 'test'
-        ? 'The ESG Suite (TEST) connector takes TEST logins only (an email with +esgtest). Sign in with your TEST login.'
-        : 'The ESG Suite connector takes your real work login. TEST logins (+esgtest) connect the ESG Suite (TEST) connector.');
+        ? 'The ' + known.label + ' connector takes TEST logins only (an email with +esgtest). Sign in with your TEST login.'
+        : 'The ' + known.label + ' connector takes your real work login. TEST logins (+esgtest) connect the ' + known.label + ' (TEST) connector.');
       return;
     }
     // D265: the code first - the developer client always; a staff client when the login is due or has an authenticator set up
@@ -133,9 +147,10 @@ $('signin').addEventListener('submit', async (ev) => {
     if (fx) diag('authenticator status', fx.error ? 'error ' + fx.error.message : JSON.stringify({ due: !!fs.due, enrolled: !!fs.enrolled, aal: fs.aal || '' }));
     const membership = async () => {
       const me = await sb.rpc('fsx_me');
-      const mem = Array.isArray(me.data) ? me.data.find((e) => e && e.t === TENANT && e.a === area && ROLES.indexOf(e.r) > -1) : null;
+      const tenant = known.tenant || 'esg';
+      const mem = Array.isArray(me.data) ? me.data.find((e) => e && e.t === tenant && e.a === area && ROLES.indexOf(e.r) > -1) : null;
       diag('fsx_me', me.error ? 'error ' + me.error.message : JSON.stringify((me.data || []).map((e) => e.t + '/' + e.a + '/' + e.r)));
-      if (!mem) { await refuse('refused', 'This login has no staff or admin membership on the ESG ' + words + ', so it cannot connect.'); return false; }
+      if (!mem) { await refuse('refused', 'This login has no staff or admin membership on ' + COMPANY[tenant] + '\'s ' + words + ', so it cannot connect.'); return false; }
       const elsewhere = area === 'test' && Array.isArray(me.data) ? me.data.filter((e) => e && e.a !== 'test') : [];   // SUP-37-08: TEST serves TEST-only logins
       if (elsewhere.length) { await refuse('refused: a membership outside TEST', 'This login also has a production membership, so it cannot connect the TEST connector. Use a TEST login (+esgtest).'); return false; }
       const c = d.client || {};
@@ -145,6 +160,7 @@ $('signin').addEventListener('submit', async (ev) => {
       $('cred').textContent = d.redirect_uri || '';
       $('cscope').textContent = d.scope || '(none)';
       if (known.developer) $('ccan').textContent = DEV_CAN;
+      else if (tenant === 'arc') $('ccan').textContent = ARC_CAN;
       return true;
     };
     if (known.developer || (fs.ok === true && fs.aal !== 'aal2' && (fs.due === true || fs.enrolled === true))) {
@@ -189,8 +205,14 @@ $('mfa').addEventListener('submit', async (ev) => {
     $('code').value = '';
     if (v.error) { say('That code was not accepted: ' + v.error.message, true); $('verify').disabled = false; return; }
     diag('authenticator code', 'verified');
-    const mk = await sb.rpc(mfaDev ? 'connector_dev_mfa_mark' : 'connector_mfa_mark', { p_client_id: mfaDev ? devCid : mfaCid });
-    diag('second factor recorded', mk.error ? 'error ' + mk.error.message : JSON.stringify(mk.data));
+    // a stored consent of a staff login marks each staff client of its area (D250 add. 22): recorded once any company's is
+    let mk = null;
+    for (const one of (mfaDev ? [devCid] : [].concat(mfaCid))) {
+      const m1 = await sb.rpc(mfaDev ? 'connector_dev_mfa_mark' : 'connector_mfa_mark', { p_client_id: one });
+      diag('second factor recorded', String(one).slice(0, 8) + ' ' + (m1.error ? 'error ' + m1.error.message : JSON.stringify(m1.data)));
+      if (!mk || (m1.data && m1.data.ok === true)) mk = m1;
+      if (mk.data && mk.data.ok === true && !Array.isArray(mfaCid)) break;
+    }
     if (mk.error || !(mk.data && mk.data.ok === true)) {
       await endPageSession('refused: no mark'); pageSession = false;
       say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
