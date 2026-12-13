@@ -44,6 +44,33 @@ async function lookup(email, area) {
   const a = await lookupIn(email, 'arc', area);
   return a.status === 404 ? e : a;
 }
+// [SIGNIN-DIR-V1]: the directory verifier (the Dashboard's _sfVerifier) and the directory itself
+const DIR_ITERS = 600000;
+async function dirVerifier(email, password) {
+  const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), { name: 'PBKDF2' }, false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(email.trim().toLowerCase() + '|dir'), iterations: DIR_ITERS, hash: 'SHA-256' }, km, 256);
+  return b64url(bits);
+}
+async function directory(email, verifier, area) {
+  try {
+    const r = await fetch(SB_URL + '/functions/v1/esg-signin-directory', { method: 'POST', headers: { apikey: SB_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email, verifier: verifier, area: area }) });
+    let body = null; try { body = await r.json(); } catch (_) { body = null; }
+    return { status: r.status, body: body };
+  } catch (_) { return { status: 0, body: null }; }
+}
+// ESG's membership first, then ARC's (the order of lookup() above): the login is one per email, so either id signs it in
+function dirHit(dir) {
+  const list = (dir && dir.status === 200 && dir.body && dir.body.ok === true && Array.isArray(dir.body.companies)) ? dir.body.companies : [];
+  const pick = list.find((c) => c && c.tenant === 'esg' && c.id) || list.find((c) => c && c.id);
+  return pick ? { status: 200, body: { ok: true, id: String(pick.id), name: String(pick.id) }, tenant: String(pick.tenant || 'esg'), fromDirectory: true } : null;
+}
+let pageVerifier = null;
+async function keepVerifier() {
+  if (!pageVerifier) return;
+  const v = pageVerifier; pageVerifier = null;
+  const r = await sb.rpc('fsx_signin_verifier_set', { p_verifier: v, p_iters: DIR_ITERS });
+  diag('directory verifier', r.error ? 'not written (' + r.error.message + ')' : (r.data === true ? 'written' : 'not written'));
+}
 async function endPageSession(why) {
   const { error } = await sb.auth.signOut({ scope: 'local' });
   diag('page session signed out (' + why + ')', error ? 'error ' + error.message : 'ok');
@@ -61,7 +88,11 @@ $('signin').addEventListener('submit', async (ev) => {
     const email = $('email').value.trim().toLowerCase(), pw = $('pw').value;
     const area = /\+esgtest[^@]*@/.test(email) ? 'test' : 'prod';   // the D115 test-login rule (+esgtest, +esgtest-user ...)
     const words = AREA_WORDS[area];
-    const who = await lookup(email, area);
+    pageVerifier = await dirVerifier(email, pw);
+    const dir = await directory(email, pageVerifier, area);
+    diag('directory', String(dir.status) + ' ' + ((dir.body && (dir.body.ok ? (Array.isArray(dir.body.companies) && dir.body.companies.length ? 'found' : 'no match') : dir.body.error)) || ''));
+    if (dir.status === 429) { pageVerifier = null; say('Too many sign-in tries for this email just now. Wait 15 minutes, then try again.', true); $('go').disabled = false; return; }
+    const who = dirHit(dir) || await lookup(email, area);
     diag('lookup', who.tenant + ' ' + area + ' ' + who.status + ' ' + ((who.body && (who.body.ok ? 'found' : who.body.error)) || ''));
     if (!(who.body && who.body.ok && who.body.id)) {
       say(who.status === 404 ? 'That email has no login on the ' + words + ' of the ESG Suite or the ARC Suite.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
@@ -74,10 +105,10 @@ $('signin').addEventListener('submit', async (ev) => {
       if (error && !(error.status === 400 || error.status === 401 || error.status === 422)) { say('Sign-in failed: ' + error.message, true); $('go').disabled = false; return; }
     }
     $('pw').value = '';
-    if (!session) { say('Incorrect password.', true); $('go').disabled = false; return; }
+    if (!session) { pageVerifier = null; say('Incorrect password.', true); $('go').disabled = false; return; }
     pageSession = true;
     diag('password grant', 'ok, ' + used + ' rounds; page session ' + String(claims(session.access_token).session_id || '').slice(0, 8));
-    const refuse = async (why, text) => { await endPageSession(why); pageSession = false; say(text, true); $('go').disabled = false; };
+    const refuse = async (why, text) => { pageVerifier = null; await endPageSession(why); pageSession = false; say(text, true); $('go').disabled = false; };
     const det = await sb.auth.oauth.getAuthorizationDetails(authId);
     if (det.error) {   // a request is bound to the first login that opens it and lasts 10 minutes: a second login or a late one is refused
       await endPageSession('details error'); pageSession = false;
@@ -94,7 +125,7 @@ $('signin').addEventListener('submit', async (ev) => {
       if (da.data && da.data.developer === true && da.data.client_id) {
         const back = d.redirect_url;
         mfaCid = devCid = String(da.data.client_id); mfaDev = true;
-        afterCode = async () => { await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
+        afterCode = async () => { await keepVerifier(); await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
         await startSecondFactor();
         return;
       }
@@ -109,11 +140,11 @@ $('signin').addEventListener('submit', async (ev) => {
       if (staffCids.length && sm.ok === true && sm.aal !== 'aal2' && (sm.due === true || sm.enrolled === true)) {
         const back = d.redirect_url;
         mfaCid = staffCids; mfaDev = false;
-        afterCode = async () => { await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
+        afterCode = async () => { await keepVerifier(); await endPageSession('already approved, code recorded'); pageSession = false; say('Returning to Claude...'); location.assign(back); return 'left'; };
         await startSecondFactor();
         return;
       }
-      await endPageSession('already approved'); location.assign(d.redirect_url); return;
+      await keepVerifier(); await endPageSession('already approved'); location.assign(d.redirect_url); return;
     }
     const cid = String((d.client && (d.client.id || d.client.client_id)) || '');
     let known = Object.prototype.hasOwnProperty.call(CLIENTS, cid) ? CLIENTS[cid] : null;
@@ -154,6 +185,11 @@ $('signin').addEventListener('submit', async (ev) => {
       const elsewhere = area === 'test' && Array.isArray(me.data) ? me.data.filter((e) => e && e.a !== 'test') : [];   // SUP-37-08: TEST serves TEST-only logins
       if (elsewhere.length) { await refuse('refused: a membership outside TEST', 'This login also has a production membership, so it cannot connect the TEST connector. Use a TEST login (+esgtest).'); return false; }
       const c = d.client || {};
+      if (who.fromDirectory) {   // [SIGNIN-DIR-V1]: the directory names the id only; the name comes from the company's names list
+        const nm = await sb.rpc('fsx_staff_names', { p_tenant: tenant, p_area: area });
+        const row = Array.isArray(nm.data) ? nm.data.find((x) => x && String(x.id || '').toUpperCase() === who.body.id.toUpperCase()) : null;
+        if (row && row.name) who.body.name = String(row.name);
+      }
       $('who').textContent = who.body.name || who.body.id;
       $('clabel').textContent = known.label;
       $('cname').textContent = c.name || c.client_name || c.id || c.client_id || '(unnamed client)';
@@ -161,6 +197,7 @@ $('signin').addEventListener('submit', async (ev) => {
       $('cscope').textContent = d.scope || '(none)';
       if (known.developer) $('ccan').textContent = DEV_CAN;
       else if (tenant === 'arc') $('ccan').textContent = ARC_CAN;
+      await keepVerifier();   // [SIGNIN-DIR-V1]: the session is full here (the code given where one was asked)
       return true;
     };
     if (known.developer || (fs.ok === true && fs.aal !== 'aal2' && (fs.due === true || fs.enrolled === true))) {
