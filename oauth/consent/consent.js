@@ -8,10 +8,10 @@ const ROLES = ['staff', 'admin'];
 // the connector clients this page approves, by OAuth client id (= connector_clients.client_id, which binds each to one company and
 // area); any other client is refused. D250 add. 22: the ARC Suite clients (tenant arc) beside ESG's.
 const CLIENTS = {
-  '056170ea-7767-4fe0-8915-47bff502ca64': { tenant: 'esg', area: 'test', label: 'ESG Suite (TEST)' },
-  '722a2083-0267-45e3-8482-bc6dffee4bd6': { tenant: 'esg', area: 'prod', label: 'ESG Suite' },
-  'cb5400e1-80a1-453a-8af0-f56a6cc45c48': { tenant: 'arc', area: 'test', label: 'ARC Suite (TEST)' },
-  '18c69cbb-fc0a-40aa-ad41-39168cf73c7a': { tenant: 'arc', area: 'prod', label: 'ARC Suite' },
+  '056170ea-7767-4fe0-8915-47bff502ca64': { tenant: 'esg', area: 'test', label: 'Trayback (ESG) TEST' },
+  '722a2083-0267-45e3-8482-bc6dffee4bd6': { tenant: 'esg', area: 'prod', label: 'Trayback (ESG)' },
+  'cb5400e1-80a1-453a-8af0-f56a6cc45c48': { tenant: 'arc', area: 'test', label: 'Trayback (ARC) TEST' },
+  '18c69cbb-fc0a-40aa-ad41-39168cf73c7a': { tenant: 'arc', area: 'prod', label: 'Trayback (ARC)' },
 };
 const COMPANY = { esg: 'ESG', arc: 'ARC' };
 const ARC_CAN = 'Read what your ARC Suite login can read: ARC\'s jobs, clients, your tasks and who is booked on the ARC Schedule. Where your role allows it, change a task, a step of a job\'s path, a note or a contact, or book, change or cancel your own time on the ARC Schedule, after you agree to each change (a Tracker change is undone from the ARC Dashboard). It deletes, issues and sends nothing.';
@@ -78,7 +78,7 @@ async function endPageSession(why) {
 let pageSession = false;
 let devCid = null, devFactor = null, mfaCid = null, mfaDev = false, afterCode = null;
 if (!authId) {
-  say('This page opens from Claude when you connect the ESG Suite connector. Start from Claude.', true);
+  say('This page opens from Claude when you connect a Trayback connector. Start from Claude.', true);
   $('go').disabled = true;
 }
 $('signin').addEventListener('submit', async (ev) => {
@@ -95,7 +95,7 @@ $('signin').addEventListener('submit', async (ev) => {
     const who = dirHit(dir) || await lookup(email, area);
     diag('lookup', who.tenant + ' ' + area + ' ' + who.status + ' ' + ((who.body && (who.body.ok ? 'found' : who.body.error)) || ''));
     if (!(who.body && who.body.ok && who.body.id)) {
-      say(who.status === 404 ? 'That email has no login on the ' + words + ' of the ESG Suite or the ARC Suite.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
+      say(who.status === 404 ? 'That email has no login on the ' + words + ' of Trayback.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
       $('go').disabled = false; return;
     }
     let session = null, used = null;
@@ -159,13 +159,13 @@ $('signin').addEventListener('submit', async (ev) => {
           const ms = await sb.rpc('fsx_mfa_status');
           const m = (ms && ms.data) || {};
           diag('developer check before the code', JSON.stringify({ due: !!m.due, aal: m.aal || '' }));
-          if (!(m.ok === true && m.due === true && m.aal !== 'aal2')) { await refuse('refused: not the developer', 'The ESG Suite developer connector is for the developer only.'); return; }
+          if (!(m.ok === true && m.due === true && m.aal !== 'aal2')) { await refuse('refused: not the developer', 'The Trayback developer connector is for the developer only.'); return; }
         }
-        known = { tenant: 'esg', area: v.area, label: String(v.label || 'ESG Suite Developer'), developer: true };
+        known = { tenant: 'esg', area: v.area, label: String(v.label || 'Trayback Developer'), developer: true };
       }
     }
     diag('client', (cid.slice(0, 8) || '(none)') + ' ' + (known ? known.area + (known.developer ? ' developer' : '') : 'unknown'));
-    if (!known) { await refuse('refused: unknown client', 'This page only connects the ESG Suite and ARC Suite connectors, and this request is from another application.'); return; }
+    if (!known) { await refuse('refused: unknown client', 'This page only connects the Trayback connectors, and this request is from another application.'); return; }
     if (known.area !== area) {
       await refuse('refused: login and connector areas differ', known.area === 'test'
         ? 'The ' + known.label + ' connector takes TEST logins only (an email with +esgtest). Sign in with your TEST login.'
@@ -222,7 +222,7 @@ async function startSecondFactor() {
     devFactor = done.id;
   } else {
     for (const f of all.filter((x) => x.factor_type === 'totp' && x.status !== 'verified')) { await sb.auth.mfa.unenroll({ factorId: f.id }); }
-    const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'ESG Suite ' + new Date().toISOString().slice(0, 16), issuer: 'ESG Suite' });
+    const en = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'Trayback ' + new Date().toISOString().slice(0, 16), issuer: 'Trayback' });
     if (en.error || !en.data) throw new Error('the authenticator could not be set up: ' + (en.error ? en.error.message : 'no answer'));
     devFactor = en.data.id;
     $('qr').src = (en.data.totp && en.data.totp.qr_code) || '';
