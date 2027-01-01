@@ -149,7 +149,7 @@ $('signin').addEventListener('submit', async (ev) => {
       const v = dc.data || {};
       diag('developer client', dc.error ? 'error ' + dc.error.message : String(!!v.developer) + (v.developer ? ' allowed ' + String(!!v.allowed) : ''));
       if (v.developer === true && (v.area === 'test' || v.area === 'prod')) {
-        if (v.area === area && v.why) { await refuse('refused: ' + v.why, v.why === 'support_expired' ? 'Support access has ended: the company\'s administrators set an end.' : 'Support access is switched off by the company\'s administrators.'); return; }
+        if (v.area === area && v.why) { await refuse('refused: ' + v.why, v.why === 'support_expired' ? 'Support access has ended: the company\'s administrators set an end. Ask them to switch it on again.' : 'Support access is switched off by the company\'s administrators. Ask them to switch it on.'); return; }
         if (v.area === area && v.allowed !== true) {
           // D265 (2026-12-03): once a login must give the code, fsx_me answers nothing to this password-only (aal1) session, so the
           // check is blind until the code: then connector_dev_mfa_mark asks again at aal2 and refuses anyone but the developer.
@@ -251,7 +251,11 @@ $('mfa').addEventListener('submit', async (ev) => {
     }
     if (mk.error || !(mk.data && mk.data.ok === true)) {
       await endPageSession('refused: no mark'); pageSession = false;
-      say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
+      // wk-tsa-9: the reason first, and that the code itself was right; the developer client may be the console, not Claude
+      const why = String((mk.data && mk.data.why) || (mk.error && mk.error.message) || 'the sign-in could not be recorded');
+      const off = /^support access/.test(why);
+      say(why.charAt(0).toUpperCase() + why.slice(1) + '. Your code was accepted, but this login was not connected. '
+        + (off ? 'Ask them to switch it on, then start' : 'Start') + ' again from ' + (mfaDev ? 'the app that sent you here.' : 'Claude.'), true);
       return;
     }
     if (mfaDev) devMark = mk.data;

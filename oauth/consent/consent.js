@@ -14,9 +14,10 @@ const CLIENTS = {
   '18c69cbb-fc0a-40aa-ad41-39168cf73c7a': { tenant: 'arc', area: 'prod', label: 'Trayback (ARC)' },
 };
 const COMPANY = { esg: 'ESG', arc: 'ARC' };
+const LOOKUP = true;   // C6 S6: a customer's project has the directory alone, no esg-signin-lookup (ci/esg_connect_build.py --project sets false)
 const ARC_CAN = 'Read what your ARC Suite login can read: ARC\'s jobs, clients, your tasks and who is booked on the ARC Schedule. Where your role allows it, change a task, a step of a job\'s path, a note or a contact, or book, change or cancel your own time on the ARC Schedule, after you agree to each change (a Tracker change is undone from the ARC Dashboard). It deletes, issues and sends nothing.';
 const AREA_WORDS = { test: 'TEST area', prod: 'production area' };
-const DEV_CAN = 'Read the hosted job stores of the developer\'s area (job records, Mapper, sampling plans, bore logs, field forms, Docs Templates, Surfaces and the rest; never timesheets, billing or the Dashboard\'s own documents). It makes no changes in this stage.';
+const DEV_CAN = 'Read the company\'s hosted job records and module stores in this area, and change them where the company lets support change data. Never the encrypted timesheets, the staff list or a key file. Every call is logged.';
 const ITERS = [600000, 10000];   // D131: a login is under one of the two counts; the Dashboard tries both (_siGrantEither)
 const $ = (id) => document.getElementById(id);
 const authId = new URLSearchParams(location.search).get('authorization_id');
@@ -76,7 +77,7 @@ async function endPageSession(why) {
   diag('page session signed out (' + why + ')', error ? 'error ' + error.message : 'ok');
 }
 let pageSession = false;
-let devCid = null, devFactor = null, mfaCid = null, mfaDev = false, afterCode = null;
+let devCid = null, devFactor = null, mfaCid = null, mfaDev = false, devMark = null, afterCode = null;
 if (!authId) {
   say('This page opens from Claude when you connect a Trayback connector. Start from Claude.', true);
   $('go').disabled = true;
@@ -92,10 +93,10 @@ $('signin').addEventListener('submit', async (ev) => {
     const dir = await directory(email, pageVerifier, area);
     diag('directory', String(dir.status) + ' ' + ((dir.body && (dir.body.ok ? (Array.isArray(dir.body.companies) && dir.body.companies.length ? 'found' : 'no match') : dir.body.error)) || ''));
     if (dir.status === 429) { pageVerifier = null; say('Too many sign-in tries for this email just now. Wait 15 minutes, then try again.', true); $('go').disabled = false; return; }
-    const who = dirHit(dir) || await lookup(email, area);
+    const who = dirHit(dir) || (LOOKUP ? await lookup(email, area) : { status: 404, body: null, tenant: 'esg' });
     diag('lookup', who.tenant + ' ' + area + ' ' + who.status + ' ' + ((who.body && (who.body.ok ? 'found' : who.body.error)) || ''));
     if (!(who.body && who.body.ok && who.body.id)) {
-      say(who.status === 404 ? 'That email has no login on the ' + words + ' of Trayback.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
+      say(!LOOKUP ? 'Incorrect email or password.' : who.status === 404 ? 'That email has no login on the ' + words + ' of Trayback.' : 'The sign-in lookup failed (HTTP ' + who.status + ').', true);
       $('go').disabled = false; return;
     }
     let session = null, used = null;
@@ -153,6 +154,7 @@ $('signin').addEventListener('submit', async (ev) => {
       const v = dc.data || {};
       diag('developer client', dc.error ? 'error ' + dc.error.message : String(!!v.developer) + (v.developer ? ' allowed ' + String(!!v.allowed) : ''));
       if (v.developer === true && (v.area === 'test' || v.area === 'prod')) {
+        if (v.area === area && v.why) { await refuse('refused: ' + v.why, v.why === 'support_expired' ? 'Support access has ended: the company\'s administrators set an end. Ask them to switch it on again.' : 'Support access is switched off by the company\'s administrators. Ask them to switch it on.'); return; }
         if (v.area === area && v.allowed !== true) {
           // D265 (2026-12-03): once a login must give the code, fsx_me answers nothing to this password-only (aal1) session, so the
           // check is blind until the code: then connector_dev_mfa_mark asks again at aal2 and refuses anyone but the developer.
@@ -179,7 +181,9 @@ $('signin').addEventListener('submit', async (ev) => {
     const membership = async () => {
       const me = await sb.rpc('fsx_me');
       const tenant = known.tenant || 'esg';
-      const mem = Array.isArray(me.data) ? me.data.find((e) => e && e.t === tenant && e.a === area && ROLES.indexOf(e.r) > -1) : null;
+      // C6 S6: at a customer support's own session reads nothing (it works through the connector alone), so the recorded code names the login
+      const mem = (Array.isArray(me.data) ? me.data.find((e) => e && e.t === tenant && e.a === area && ROLES.indexOf(e.r) > -1) : null)
+        || (known.developer && devMark && devMark.staff_id && devMark.area === area ? devMark : null);
       diag('fsx_me', me.error ? 'error ' + me.error.message : JSON.stringify((me.data || []).map((e) => e.t + '/' + e.a + '/' + e.r)));
       if (!mem) { await refuse('refused', 'This login has no staff or admin membership on ' + COMPANY[tenant] + '\'s ' + words + ', so it cannot connect.'); return false; }
       const elsewhere = area === 'test' && Array.isArray(me.data) ? me.data.filter((e) => e && e.a !== 'test') : [];   // SUP-37-08: TEST serves TEST-only logins
@@ -252,9 +256,14 @@ $('mfa').addEventListener('submit', async (ev) => {
     }
     if (mk.error || !(mk.data && mk.data.ok === true)) {
       await endPageSession('refused: no mark'); pageSession = false;
-      say('The second factor could not be recorded' + (mk.data && mk.data.why ? ': ' + mk.data.why : '') + '. Start again from Claude.', true);
+      // wk-tsa-9: the reason first, and that the code itself was right; the developer client may be the console, not Claude
+      const why = String((mk.data && mk.data.why) || (mk.error && mk.error.message) || 'the sign-in could not be recorded');
+      const off = /^support access/.test(why);
+      say(why.charAt(0).toUpperCase() + why.slice(1) + '. Your code was accepted, but this login was not connected. '
+        + (off ? 'Ask them to switch it on, then start' : 'Start') + ' again from ' + (mfaDev ? 'the app that sent you here.' : 'Claude.'), true);
       return;
     }
+    if (mfaDev) devMark = mk.data;
     const after = afterCode ? await afterCode() : true;
     if (after === 'left') return;   // a self-approved reconnect: back to Claude
     if (!after) { $('mfa').hidden = true; $('signin').hidden = false; return; }
