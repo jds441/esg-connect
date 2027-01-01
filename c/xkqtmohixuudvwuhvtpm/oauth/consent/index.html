@@ -23,7 +23,8 @@
   #msg { margin-top:16px; font-size:14px; } #msg.bad { color:var(--bad); }
   #qr { display:block; width:180px; height:180px; margin:8px 0; background:#fff; }
   code { font:13px/1.4 ui-monospace, Consolas, monospace; word-break:break-all; }
-  #diag { margin-top:16px; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); white-space:pre-wrap; }
+  #tech { margin-top:16px; color:var(--muted); font-size:13px; }
+  #diag { margin-top:8px; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); white-space:pre-wrap; }
 </style>
 </head>
 <body>
@@ -61,10 +62,10 @@
       <button id="approve" type="button">Approve</button><button id="deny" class="secondary" type="button">Deny</button>
     </section>
     <p id="msg" role="status"></p>
-    <div id="diag"></div>
+    <details id="tech"><summary>Technical details</summary><div id="diag"></div></details>
   </div>
 </main>
 <script src="supabase-2.118.0.js" integrity="sha384-TcHRA3zBbn+Lexh5n+Oil4guNPOS3rjNDpGRAN46u/s/mB2IZ50ceC6TYDU2yvgK"></script>
-<script src="consent.js?v=76c9f5007380" integrity="sha384-JacihRhAktBYWaNP8mioWo1cvaC8hyM6naHcxkhLBG++gnftAZuSoVy4ZXTrt50l"></script>
+<script src="consent.js?v=b0b4a7edda89" integrity="sha384-PTJMg0NJOlGXiJhqWHwzNp6JorgspH5FMOA4MA+lM7iAu3oUMgi19F1B6yqC192X"></script>
 </body>
 </html>
